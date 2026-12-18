@@ -7,10 +7,11 @@ import { lengthDelimited as m, varintField as v } from '../protobuf.mjs';
 const tools = [{ type: 'function', function: { name: 'exec_command', parameters: { type: 'object', properties: { cmd: { type: 'string' } }, required: ['cmd'], additionalProperties: false } } }];
 const request = (extra = {}) => ({ messages: [{ role: 'user', content: 'fixture prompt' }], ...extra });
 const fence = '```tool_call\n{"name":"exec_command","arguments":{"cmd":"ls"}}\n```';
-const frame = (text = 'ok', { id, mode = 3, complete = true, thinking = 2, attribution = mode === 1 ? 'Used 4 Hydrogen High model' : mode === 3 ? 'Used 4 Neon High model' : mode === 8 ? 'Used 4 Carbon High model' : undefined, fallback, downgrade, nativeTools = false } = {}) => m(1003, m(1, Buffer.concat([
+const frame = (text = 'ok', { id, mode = 3, complete = true, thinking = 2, attribution = mode === 1 ? 'Used 4 Hydrogen High model' : mode === 3 ? 'Used 4 Neon High model' : mode === 8 ? 'Used 4 Carbon High model' : undefined, displayName, fallback, downgrade, nativeTools = false } = {}) => m(1003, m(1, Buffer.concat([
   ...(text === null ? [] : [m(1, Buffer.concat([...(id === undefined ? [] : [m(1, Buffer.from(id))]), m(2, m(1, Buffer.from(text)))]))]),
   ...(mode === null ? [] : [v(41, mode)]), ...(thinking === null ? [] : [v(42, thinking)]),
   v(9, Number(complete)), ...(fallback === undefined ? [] : [v(11, fallback)]), ...(attribution === undefined || attribution === null ? [] : [m(30, Buffer.from(attribution))]), ...(downgrade === undefined ? [] : [v(31, downgrade)]), ...(nativeTools ? [m(7, Buffer.alloc(0))] : []),
+  ...(displayName === undefined || displayName === null ? [] : [m(52, Buffer.from(displayName))]),
 ])));
 const event = bytes => ({ type: 'frame', bytes });
 const end = (grpcStatus = 0, httpStatus = 200) => ({ type: 'end', grpcStatus, httpStatus });
@@ -698,4 +699,65 @@ test('Batch 3A: incremental preCallContent scales linearly across 800 deferred f
     const actualTemplate = parse(inner1001).find(f => f.number === 1).payload;
     assert.deepEqual(actualTemplate, expectedTemplate, `flat protobuf wire mismatch for allowNativeTools=${allowNativeTools}`);
   }
+});
+
+test('updated upstream High / Helium attributions and field-52 display names verify cleanly while strictly rejecting Auto/Legacy/Flash downgrades (#54, #55)', async () => {
+  const accepted = [
+    ['gemini-hydrogen', 1, 'Used Helium High model', 'Helium High'],
+    ['gemini-hydrogen', 1, 'Used Helium Medium model', 'Helium Medium'],
+    ['gemini-hydrogen', 1, 'Used Helium Low model', 'Helium Low'],
+    ['gemini-hydrogen', 1, 'Used Helium model', 'Helium'],
+    ['gemini-hydrogen', 1, 'Used 4 Helium High model', undefined],
+    ['gemini-hydrogen', 1, null, 'Helium High'],
+    ['gemini-neon', 3, 'Used Neon High model', 'Neon High'],
+    ['gemini-neon', 3, 'Used Neon Medium model', 'Neon Medium'],
+    ['gemini-neon', 3, 'Used Neon Low model', 'Neon Low'],
+    ['gemini-neon', 3, 'Used Neon model', 'Neon'],
+    ['gemini-neon', 3, null, 'Neon High'],
+    ['gemini-carbon', 8, 'Used Carbon High model', 'Carbon High'],
+    ['gemini-carbon', 8, 'Used Carbon Medium model', 'Carbon Medium'],
+    ['gemini-carbon', 8, 'Used Carbon Low model', 'Carbon Low'],
+    ['gemini-carbon', 8, 'Used Carbon model', 'Carbon'],
+    ['gemini-carbon', 8, null, 'Carbon High'],
+  ];
+  for (const [model, mode, attribution, displayName] of accepted) {
+    const { p } = fixture([event(frame('verified', { mode, attribution, displayName })), end()]);
+    const result = await p.runTurn('a', request({ model }));
+    assert.equal(result.model, model);
+    assert.equal(result.resolvedModeCategory, mode);
+    assert.equal(result.content, 'verified');
+    assert.equal(result.attribution, attribution ?? displayName);
+  }
+
+  // Upstream temporary-chat Auto downgrade, wrong-family labels, prose mentions, and field-30/52 conflicts must fail closed.
+  const downgraded = [
+    ['gemini-hydrogen', { mode: 6, attribution: 'Used auto model selection', displayName: 'Auto' }],
+    ['gemini-neon', { mode: 6, attribution: 'Used auto model selection', displayName: 'Auto' }],
+    ['gemini-carbon', { mode: 6, attribution: 'Used auto model selection', displayName: 'Auto' }],
+    ['gemini-hydrogen', { mode: 1, attribution: 'Used auto model selection', displayName: 'Auto' }],
+    ['gemini-hydrogen', { mode: 1, attribution: 'Used Legacy model', displayName: 'Legacy' }],
+    ['gemini-hydrogen', { mode: 1, attribution: 'Used 3.5 Flash model' }],
+    ['gemini-hydrogen', { mode: 1, attribution: 'Used Neon High model', displayName: 'Neon High' }],
+    ['gemini-hydrogen', { mode: 1, attribution: 'Helium unavailable, Used auto model selection' }],
+    ['gemini-hydrogen', { mode: 1, attribution: 'Used Helium High model', displayName: 'Auto' }],
+    ['gemini-neon', { mode: 3, attribution: 'Used Helium High model', displayName: 'Helium High' }],
+    ['gemini-neon', { mode: 3, attribution: 'Used Neon High model', displayName: 'Auto' }],
+    ['gemini-carbon', { mode: 8, attribution: 'Used Helium High model', displayName: 'Helium High' }],
+    ['gemini-carbon', { mode: 8, attribution: 'Used Carbon High model', displayName: 'Neon High' }],
+  ];
+  for (const [model, info] of downgraded) {
+    const emitted = [];
+    const { p } = fixture([event(frame('MUST_NOT_LEAK', info)), end()]);
+    await rejects(
+      p.runTurn('a', request({ model }), delta => { emitted.push(delta); }, { incrementalOutput: true }),
+      'MODEL_DOWNGRADE_REJECTED',
+    );
+    assert.deepEqual(emitted, []);
+  }
+
+  // Malformed or duplicate field-52 display name fails closed as INVALID_NATIVE_RESPONSE.
+  const badWireType52 = m(1003, m(1, Buffer.concat([v(9, 1), v(41, 1), m(30, Buffer.from('Used Helium High model')), v(52, 1)])));
+  await rejects(fixture([event(badWireType52), end()]).p.runTurn('a', request({ model: 'gemini-hydrogen' })), 'INVALID_NATIVE_RESPONSE');
+  const dup52 = m(1003, m(1, Buffer.concat([v(9, 1), v(41, 1), m(52, Buffer.from('Helium High')), m(52, Buffer.from('Helium High'))])));
+  await rejects(fixture([event(dup52), end()]).p.runTurn('a', request({ model: 'gemini-hydrogen' })), 'INVALID_NATIVE_RESPONSE');
 });

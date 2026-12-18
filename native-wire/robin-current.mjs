@@ -52,6 +52,7 @@ export const VIDEO_FORMAT_COMPANION_IDS = Object.freeze({
 });
 export const VIDEO_AUTO_MODEL_ID = '8c46e95b1a07cecc';
 export const FEATURE_MODE_MUSIC_GENERATION = 21;
+export const FEATURE_MODE_MANUAL_TEMPORARY_CHAT = 41;
 export const MUSIC_DESKTOP_CAPABILITIES = Object.freeze([362, 373]);
 
 /** Native ROBINRequestMetadata subset. No device IDs or hardware attestation. */
@@ -134,13 +135,16 @@ function imageAttachments(images) {
  * Model IDs and mode numbers are passed explicitly by caller policy.
  * Built-in tools, overage credits and smart model selection default off.
  */
-export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false, musicGeneration = false, videoGeneration = false, videoAspectRatio = '16:9', videoFormat = 'mp4' } = {}) {
+export function buildClientGenerate({ userText, images = [], systemText, modelId, identifiers, clientMetadata, includePolicyFlags = true, temporaryChat = false, smartModelSelection = false, disableNativeTools = true, generateMessageTree = false, musicGeneration = false, videoGeneration = false, videoAspectRatio = '16:9', videoFormat = 'mp4', featureMode } = {}) {
   if (typeof smartModelSelection !== 'boolean') throw new TypeError('Invalid smart model selection');
   if (typeof disableNativeTools !== 'boolean') throw new TypeError('Invalid native tools flag');
   if (typeof generateMessageTree !== 'boolean') throw new TypeError('Invalid generate message tree flag');
   if (typeof musicGeneration !== 'boolean') throw new TypeError('Invalid music generation flag');
   if (typeof videoGeneration !== 'boolean') throw new TypeError('Invalid video generation flag');
   if (musicGeneration && videoGeneration) throw new Error('Cannot enable both musicGeneration and videoGeneration');
+  if (featureMode !== undefined && (!Number.isSafeInteger(featureMode) || featureMode < 0 || featureMode > 255)) throw new TypeError('Invalid feature mode');
+  if (videoGeneration && featureMode !== undefined) throw new Error('Cannot set featureMode with videoGeneration');
+  if (musicGeneration && featureMode !== undefined && featureMode !== FEATURE_MODE_MUSIC_GENERATION) throw new Error('Conflicting featureMode for musicGeneration');
   let videoCompanionIds = null;
   if (videoGeneration) {
     if (!Object.hasOwn(VIDEO_ASPECT_RATIO_COMPANION_IDS, videoAspectRatio)) {
@@ -179,7 +183,10 @@ export function buildClientGenerate({ userText, images = [], systemText, modelId
     // client_input_companion_selection (35)={1: [16|17]} (Landscape/Portrait), intentionally omitting field 26.
     fields.push(varintField(17, 2), varintField(18, 1));
   }
-  if (musicGeneration) fields.push(varintField(26, FEATURE_MODE_MUSIC_GENERATION));
+  const effectiveFeatureMode = featureMode !== undefined
+    ? featureMode
+    : (musicGeneration ? FEATURE_MODE_MUSIC_GENERATION : undefined);
+  if (effectiveFeatureMode !== undefined) fields.push(varintField(26, effectiveFeatureMode));
   if (systemText !== undefined) fields.push(message(29, string(4, systemText)));
   // Temporary chat keeps the turn out of the account's saved conversation history.
   if (temporaryChat) fields.push(varintField(31, 1));
@@ -206,11 +213,12 @@ export function decodeClientGenerateResponseFields(fields, { includeModels = tru
     models, conversationId: stringValue(responseIds, 1), requestId: stringValue(responseIds, 2),
     completed: scalar(fields, 9) === 1,
     fallback: scalar(fields, 11), attribution: stringValue(fields, 30),
+    modelDisplayName: stringValue(fields, 52),
     downgradeReason: scalar(fields, 31), resolvedModeCategory: scalar(fields, 41),
     thinkingLevel: scalar(fields, 42), modeVariantId: stringValue(fields, 39),
     routingVariantId: stringValue(fields, 40),
     hasToolOperations: fields.some(value => value.number === 7),
-    unknownFieldNumbers: fields.filter(value => ![1, 2, 7, 9, 11, 30, 31, 39, 40, 41, 42].includes(value.number)).map(value => value.number)
+    unknownFieldNumbers: fields.filter(value => ![1, 2, 7, 9, 11, 30, 31, 39, 40, 41, 42, 52].includes(value.number)).map(value => value.number)
   };
 }
 

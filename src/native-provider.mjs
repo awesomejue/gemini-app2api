@@ -11,7 +11,7 @@ import { ProtocolError, protocolError, compileToolPolicy, isCompiledToolPolicy, 
 import { resolvePromptToolLimits } from './prompt-tool-schema.mjs';
 import { MODEL_ALIASES, MODEL_MODES, MODEL_SPECS, NATIVE_MODELS, PROMPT_MAX_BYTES, CANONICAL_BUILT, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, buildCanonicalPrompt, writeChatResponse, writeResponsesResponse } from './openai-contract.mjs';
 import { RESPONSE_TOOL_IDENTITIES } from './responses-tool-namespaces.mjs';
-import { safeNativeEvidence } from './gateway/native-evidence.mjs';
+import { hasCarbonAttribution, hasHydrogenAttribution, hasNeonAttribution, safeNativeEvidence } from './gateway/native-evidence.mjs';
 import { decodePassiveQuota, mergeQuotaObservation } from './gateway/quota.mjs';
 import { uploadNativeImages, createImageBlobCache, resolveNativeImageAttachments } from './gateway/image-upload.mjs';
 import { downloadRemoteImages } from './gateway/image-download.mjs';
@@ -38,9 +38,6 @@ const failWithEvidence = (code, evidence) => {
   throw Object.assign(protocolError(code, 502), { nativeEvidence: evidence });
 };
 const utf8 = new TextDecoder('utf-8', { fatal: true });
-const HYDROGEN_ATTRIBUTION = /\bhydrogen\b/i;
-const NEON_ATTRIBUTION = /\bneon\b/i;
-const CARBON_ATTRIBUTION = /\bcarbon\b/i;
 const ASYNC_DEEP_THINK_PLACEHOLDER_RE = /^\s*I'm on it\.\s*Responses with Deep Think can take some time, so check back in a bit\.\s*https?:\/\/googleusercontent\.com\/agentic_processing_chip\/\d+\s*$/i;
 const CLOSING_FENCE_LINE_RE = /^ {0,3}`{3,}/;
 const PENDING_TOOL_OPEN_RE = /^ {0,3}`{3,}[ \t]*t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?[ \t]*$/;
@@ -132,11 +129,13 @@ function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = fals
   if (!client) return null;
   const fields = parse(client.payload);
   // Ambiguous evidence must not be resolved by a decoder's first/last field rule.
-  for (const n of [1, 9, 11, 30, 31, 41, 42]) one(fields, n);
-  const attribution = one(fields, 30);
-  if (attribution) {
-    if (attribution.wire !== 2 || attribution.payload.length > 4096) fail('INVALID_NATIVE_RESPONSE');
-    try { utf8.decode(attribution.payload); } catch { fail('INVALID_NATIVE_RESPONSE'); }
+  for (const n of [1, 9, 11, 30, 31, 41, 42, 52]) one(fields, n);
+  for (const n of [30, 52]) {
+    const label = one(fields, n);
+    if (label) {
+      if (label.wire !== 2 || label.payload.length > 4096) fail('INVALID_NATIVE_RESPONSE');
+      try { utf8.decode(label.payload); } catch { fail('INVALID_NATIVE_RESPONSE'); }
+    }
   }
   const info = decodeClientGenerateResponseFields(fields, { includeModels: false });
   if (info.hasToolOperations) fail('UNSUPPORTED_NATIVE_TOOL_EVENT');
@@ -410,7 +409,7 @@ export class NativeDirectProvider {
     const includeThoughts = context.includeThoughts === true && !body.native_search && !body.native_youtube;
     let reasoningContent = '', thoughtSnapshot = '', reasoningBytes = 0, sentReasoningLength = 0, thoughtEmissionDisabled = false, thoughtWrapped12_1_1 = false;
     let observedFallback = null, downgradeReason = null, observedAttribution = null;
-    const attributionMatches = value => (!requiresHydrogen || HYDROGEN_ATTRIBUTION.test(value ?? '')) && (!requiresNeon || NEON_ATTRIBUTION.test(value ?? '')) && (!requiresCarbon || CARBON_ATTRIBUTION.test(value ?? ''));
+    const attributionMatches = value => (!requiresHydrogen || hasHydrogenAttribution(value)) && (!requiresNeon || hasNeonAttribution(value)) && (!requiresCarbon || hasCarbonAttribution(value));
     const attributionVerified = () => attributionMatches(observedAttribution);
     let snapshotId = null, revisionCount = 0, quotaObservation = null, quotaFrames = 0;
     let capturedContinuation = null, observed1003ConvId = null, observed1014ConvId = null, convIdConflict = false, continuationHandleRejection = null;
@@ -824,9 +823,17 @@ export class NativeDirectProvider {
           if (frameMode !== null && frameMode !== undefined && (frameMode !== 0 || hasContentOrComplete || observedMode === null)) {
             observedMode = frameMode;
           }
-          if (frameResolved && info.attribution !== null && info.attribution.length > 0) {
-            observedAttribution = info.attribution;
-            if (!attributionMatches(info.attribution)) downgrade = true;
+          const hasAttribution = info.attribution !== null && info.attribution.length > 0;
+          const hasDisplayName = info.modelDisplayName !== null && info.modelDisplayName !== undefined && info.modelDisplayName.length > 0;
+          if (frameResolved && (hasAttribution || hasDisplayName)) {
+            if (hasAttribution) {
+              observedAttribution = info.attribution;
+              if (!attributionMatches(info.attribution)) downgrade = true;
+            }
+            if (hasDisplayName) {
+              if (!hasAttribution) observedAttribution = info.modelDisplayName;
+              if (!attributionMatches(info.modelDisplayName)) downgrade = true;
+            }
           }
           // Final generate evidence must name the requested mode unless auto selection is enabled.
           // Prior proven rejection is sticky; an unresolved zero is not a proven downgrade.

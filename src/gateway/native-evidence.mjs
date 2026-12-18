@@ -1,6 +1,34 @@
 // Bounded admin diagnostics. Upstream error headers are text, never executable HTML.
 import { NATIVE_RESPONSE_LIMITS } from './native-response-limits.mjs';
 import { NATIVE_MODELS } from '../openai-contract.mjs';
+// Anchored full-label matchers for service attribution (field 30) and model display name (field 52).
+// Never matches model names mentioned in fallback prose or prefix lookalikes.
+const EN_ATTRIBUTION_RE =
+  /^Used (?:Gemini )?(?:4 )?(Hydrogen|Helium|Neon|Carbon)(?: (?:Low|Medium|High))?(?: model)?$/i;
+const EN_DISPLAY_NAME_RE =
+  /^(?:Gemini )?(?:4 )?(Hydrogen|Helium|Neon|Carbon)(?: (?:Low|Medium|High))?$/i;
+const ZH_ATTRIBUTION_RE =
+  /^使用了(?:“(?:Gemini )?(?:4 )?(Hydrogen|Helium|Neon|Carbon)(?: (?:Low|Medium|High))?”| (?:Gemini )?(?:4 )?(Hydrogen|Helium|Neon|Carbon)(?: (?:Low|Medium|High))? 模型)$/i;
+export function classifyModelAttribution(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 256) return null;
+  const raw =
+    EN_ATTRIBUTION_RE.exec(value)?.[1] ??
+    EN_DISPLAY_NAME_RE.exec(value)?.[1] ??
+    ZH_ATTRIBUTION_RE.exec(value)?.[1] ??
+    ZH_ATTRIBUTION_RE.exec(value)?.[2];
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lower === 'hydrogen' || lower === 'helium') return 'gemini-hydrogen';
+  if (lower === 'neon') return 'gemini-neon';
+  if (lower === 'carbon') return 'gemini-carbon';
+  return null;
+}
+export const hasHydrogenAttribution = (value) =>
+  classifyModelAttribution(value) === 'gemini-hydrogen';
+export const hasNeonAttribution = (value) =>
+  classifyModelAttribution(value) === 'gemini-neon';
+export const hasCarbonAttribution = (value) =>
+  classifyModelAttribution(value) === 'gemini-carbon';
 const bounded = (value, min, max) =>
   Number.isSafeInteger(value) && value >= min && value <= max ? value : null;
 // Fixed protocol reason strings only; arbitrary GOAWAY opaque data is never retained.

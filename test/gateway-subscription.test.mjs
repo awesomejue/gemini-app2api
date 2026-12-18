@@ -7,7 +7,7 @@ import { parse, lengthDelimited as m, varintField as v } from '../native-wire/pr
 import { frameGrpcMessage } from '../native-wire/robin-current.mjs';
 import { decodeSubscription, safeSubscription, buildSubscriptionRequest, SUBSCRIPTION_CAPABILITY_USER_TIER } from '../src/gateway/subscription.mjs';
 import { fetchGoogleSubscription, SUBSCRIPTION_ORIGIN, SUBSCRIPTION_RPC } from '../src/gateway/subscription-transport.mjs';
-import { hasCarbonAttribution, isConfirmedNeonExcludedSubscription, isConfirmedCarbonExcludedSubscription, modelRoutingAllowed, modelState, verifiedState } from '../src/gateway/provider-state.mjs';
+import { hasCarbonAttribution, hasHydrogenAttribution, hasNeonAttribution, isConfirmedNeonExcludedSubscription, isConfirmedCarbonExcludedSubscription, modelRoutingAllowed, modelState, verifiedState } from '../src/gateway/provider-state.mjs';
 import { fixture } from './gateway-fixture.mjs';
 const snapshot = (tier = 2) => v(21, tier);
 const observedAt = '2026-10-28T12:00:00.000Z';
@@ -405,9 +405,16 @@ test('confirmed Free subscription invalidates stale pre-Free Neon verification a
 test('Carbon verification needs mode 8 plus Carbon attribution and records attributionVerified; Neon, Hydrogen and Flash Lite keep their own rules', () => {
   const CARBON = 'gemini-carbon';
   // Real attributions seen on a Google AI Ultra account: High (level 2), Medium (level 4) and the plain form (levels 0 and 1).
-  for (const value of ['Used 4 Carbon High model', 'Used 4 Carbon Medium model', 'Used 4 Carbon model']) assert.equal(hasCarbonAttribution(value), true, value);
-  for (const value of ['Used 4 Neon High model', 'Used 4 Hydrogen High model', 'Used 4 Carbonara model', 'Used 4 Carbonated model', '', null, undefined, 8]) assert.equal(hasCarbonAttribution(value), false);
+  for (const value of ['Used 4 Carbon High model', 'Used 4 Carbon Medium model', 'Used 4 Carbon model', 'Used Carbon High model', 'Used Carbon model', 'Carbon High']) assert.equal(hasCarbonAttribution(value), true, value);
+  for (const value of ['Used 4 Neon High model', 'Used Neon High model', 'Used 4 Hydrogen High model', 'Used Helium High model', 'Used auto model selection', 'Auto', 'Used 4 Carbonara model', 'Used 4 Carbonated model', 'Carbon unavailable, Used Auto model', '', null, undefined, 8]) assert.equal(hasCarbonAttribution(value), false);
+  for (const value of ['Used 4 Neon High model', 'Used Neon High model', 'Used Neon Medium model', 'Used Neon Low model', 'Used Neon model', 'Neon High']) assert.equal(hasNeonAttribution(value), true, value);
+  for (const value of ['Used 4 Carbon High model', 'Used Helium High model', 'Used auto model selection', 'Auto', 'Neon unavailable, Used Auto model', '', null, undefined]) assert.equal(hasNeonAttribution(value), false);
+  for (const value of ['Used 4 Hydrogen High model', 'Used 4 Hydrogen model', 'Used Helium High model', 'Used Helium Medium model', 'Used Helium Low model', 'Used Helium model', 'Helium High']) assert.equal(hasHydrogenAttribution(value), true, value);
+  for (const value of ['Used Neon High model', 'Used Carbon High model', 'Used 3.5 Flash model', 'Used Legacy model', 'Used auto model selection', 'Auto', 'Helium unavailable, Used Auto model', '', null, undefined]) assert.equal(hasHydrogenAttribution(value), false);
   assert.deepEqual(verifiedState(CARBON, { model: CARBON, resolvedModeCategory: 8, attribution: 'Used 4 Carbon High model' }, 1000), { state: 'verified', checkedAt: 1000, mode: 8, attributionVerified: true });
+  assert.deepEqual(verifiedState(CARBON, { model: CARBON, resolvedModeCategory: 8, attribution: 'Used Carbon High model' }, 1000), { state: 'verified', checkedAt: 1000, mode: 8, attributionVerified: true });
+  assert.deepEqual(verifiedState('gemini-neon', { model: 'gemini-neon', resolvedModeCategory: 3, attribution: 'Used Neon High model' }, 1000), { state: 'verified', checkedAt: 1000, mode: 3, attributionVerified: true });
+  assert.deepEqual(verifiedState('gemini-hydrogen', { model: 'gemini-hydrogen', resolvedModeCategory: 1, attribution: 'Used Helium High model' }, 1000), { state: 'verified', checkedAt: 1000, mode: 1, attributionVerified: true });
   for (const result of [
     { model: CARBON, resolvedModeCategory: 8 },
     { model: CARBON, resolvedModeCategory: 8, attribution: 'Used 4 Neon High model' },

@@ -10,6 +10,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
   openDirectTurn,
+  resolveTurnFeatureMode,
   NATIVE_COMPATIBILITY_VERSION,
   DEFAULT_HTTP2_PING_INTERVAL_MS,
   MAX_HTTP2_PING_INTERVAL_MS,
@@ -28,6 +29,9 @@ import {
 import { NativeDirectProvider } from "../src/native-provider.mjs";
 import { automaticRecoveryKind } from "../src/gateway/automatic-recovery.mjs";
 import {
+  buildClientGenerate,
+  FEATURE_MODE_MANUAL_TEMPORARY_CHAT,
+  FEATURE_MODE_MUSIC_GENERATION,
   GrpcMessageReader,
   frameGrpcMessage,
   NATIVE_VERSION,
@@ -1114,4 +1118,94 @@ test("resolveOutboundUserAgent defaults to 'node', validates GEMINI_USER_AGENT, 
   for await (const ev of turn.events) { if (ev.type === "end") break; }
   turn.cancel();
   assert.equal(seenH2Ua, "ops-h2/4.2");
+});
+
+test("openDirectTurn sets ClientGenerate field 26 = 41 only for temporaryChat manual modes 1/3/8 and excludes Flash-Lite, Auto, non-temporary turns, and media generation (#54, #55)", async () => {
+  const { EventEmitter } = await import("node:events");
+  const captureInitialField26 = (turnOptions) => {
+    let capturedWire = null;
+    const fakeConnect = () => {
+      const session = new EventEmitter();
+      session.socket = new EventEmitter();
+      session.close = () => session.emit("close");
+      session.destroy = () => {};
+      session.ping = () => {};
+      session.request = () => {
+        const req = new EventEmitter();
+        const chunks = [];
+        req.write = (c) => chunks.push(Buffer.from(c));
+        req.end = (c) => {
+          if (c) chunks.push(Buffer.from(c));
+          capturedWire = Buffer.concat(chunks);
+        };
+        req.close = () => {};
+        return req;
+      };
+      return session;
+    };
+    const turn = openDirectTurn(
+      "synthetic-token",
+      { messages: [{ role: "user", content: "probe" }], timeoutMs: 5000, ...turnOptions },
+      { connect: fakeConnect },
+    );
+    turn.cancel();
+    const reader = new GrpcMessageReader();
+    const frames = reader.push(capturedWire);
+    reader.finish();
+    const ext1000 = field(frames[0], 1000);
+    const ext1001 = field(ext1000, 1001);
+    const template = field(ext1001, 1);
+    return number(field(template, 26));
+  };
+
+  // Manual temporaryChat models (Hydrogen=1, Neon=3, Carbon=8) and native_search -> field 26 = 41
+  for (const modeCategory of [1, 3, 8]) {
+    assert.equal(resolveTurnFeatureMode({ modeCategory, temporaryChat: true, smartModelSelection: false }), FEATURE_MODE_MANUAL_TEMPORARY_CHAT);
+    assert.equal(captureInitialField26({ modeCategory, thinkingLevel: 2, temporaryChat: true }), 41);
+  }
+  for (const modeCategory of [1, 3]) {
+    assert.equal(
+      captureInitialField26({ modeCategory, thinkingLevel: 2, temporaryChat: true, allowNativeTools: true, nativeToolMode: "google" }),
+      41,
+    );
+  }
+
+  // Flash-Lite (mode 6), gemini-auto (smartModelSelection), and non-temporary turns (including native_youtube) omit field 26
+  assert.equal(captureInitialField26({ modeCategory: 6, thinkingLevel: 0, temporaryChat: true }), undefined);
+  assert.equal(captureInitialField26({ modeCategory: null, thinkingLevel: null, smartModelSelection: true, temporaryChat: true }), undefined);
+  assert.equal(captureInitialField26({ modeCategory: 3, thinkingLevel: 2, temporaryChat: false }), undefined);
+  assert.equal(
+    captureInitialField26({ modeCategory: 3, thinkingLevel: 2, temporaryChat: false, allowNativeTools: true, nativeToolMode: "youtube_tool" }),
+    undefined,
+  );
+
+  // Media generation turns keep their existing field-26 behavior (image: omitted, music: 21, video: omitted)
+  assert.equal(
+    captureInitialField26({ modeCategory: 1, thinkingLevel: 0, temporaryChat: true, allowNativeTools: true, nativeToolMode: "image_generation" }),
+    undefined,
+  );
+  assert.equal(
+    captureInitialField26({ modeCategory: 1, thinkingLevel: 0, temporaryChat: true, allowNativeTools: true, nativeToolMode: "music_generation" }),
+    FEATURE_MODE_MUSIC_GENERATION,
+  );
+  assert.equal(
+    captureInitialField26({ modeCategory: 6, thinkingLevel: 1, smartModelSelection: true, temporaryChat: false, allowNativeTools: true, nativeToolMode: "video_generation" }),
+    undefined,
+  );
+
+  // Boundary validation on buildClientGenerate and buildConsumerToolInitial
+  for (const bad of [-1, 256, 1.5, "41", null]) {
+    assert.throws(() => buildClientGenerate({ userText: "x", featureMode: bad }), TypeError);
+    assert.throws(() => buildConsumerToolInitial({ userText: "x", featureMode: bad }), { code: "INVALID_FEATURE_MODE" });
+  }
+  assert.throws(() => buildClientGenerate({ userText: "x", videoGeneration: true, featureMode: 41 }), /videoGeneration/);
+  assert.throws(() => buildClientGenerate({ userText: "x", musicGeneration: true, featureMode: 41 }), /musicGeneration/);
+  assert.throws(
+    () => buildConsumerToolInitial({ userText: "x", allowNativeTools: true, nativeToolMode: "video_generation", featureMode: 41 }),
+    { code: "INVALID_FEATURE_MODE" },
+  );
+  assert.throws(
+    () => buildConsumerToolInitial({ userText: "x", allowNativeTools: true, nativeToolMode: "music_generation", featureMode: 41 }),
+    { code: "INVALID_FEATURE_MODE" },
+  );
 });

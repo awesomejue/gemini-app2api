@@ -13,6 +13,7 @@ import {
   MAX_MESSAGE_BYTES,
 } from "../../native-wire/protobuf.mjs";
 import {
+  FEATURE_MODE_MANUAL_TEMPORARY_CHAT,
   GrpcMessageReader,
   frameGrpcMessage,
   NATIVE_VERSION,
@@ -61,6 +62,30 @@ export const NATIVE_RPC =
 // ProcessQuery compatibility snapshot shared with native-wire/robin-current.mjs.
 // A protocol constant, not a runtime App dependency or copied device identity.
 export const NATIVE_COMPATIBILITY_VERSION = NATIVE_VERSION;
+const MEDIA_GENERATION_TOOL_MODES = new Set([
+  "image_generation",
+  "music_generation",
+  "video_generation",
+]);
+const MANUAL_TEMPORARY_CHAT_MODES = new Set([1, 3, 8]);
+export function resolveTurnFeatureMode({
+  featureMode,
+  temporaryChat = true,
+  smartModelSelection = false,
+  nativeToolMode = null,
+  modeCategory,
+} = {}) {
+  if (featureMode !== undefined) return featureMode === null ? undefined : featureMode;
+  if (
+    temporaryChat === true &&
+    smartModelSelection === false &&
+    !MEDIA_GENERATION_TOOL_MODES.has(nativeToolMode) &&
+    MANUAL_TEMPORARY_CHAT_MODES.has(modeCategory)
+  ) {
+    return FEATURE_MODE_MANUAL_TEMPORARY_CHAT;
+  }
+  return undefined;
+}
 const FRAME2_LEAD = Buffer.concat([v(1, 1), varint(1007n * 8n + 2n)]);
 const FRAME2_INNER_TAG = varint(1n * 8n + 2n);
 const FRAME3_WIRE = frameGrpcMessage(
@@ -105,6 +130,7 @@ export function openDirectTurn(
     thinkingLevel = 2,
     smartModelSelection = false,
     temporaryChat = true,
+    featureMode,
     continuation,
     timeoutMs = 180000,
     pingIntervalMs,
@@ -144,6 +170,13 @@ export function openDirectTurn(
   const text = messages[0].content;
   if (Buffer.byteLength(text, "utf8") > PROMPT_MAX_BYTES) throw fault("PROMPT_TOO_LARGE", 413);
   const textBytes = Buffer.from(text, "utf8");
+  const selectedFeatureMode = resolveTurnFeatureMode({
+    featureMode,
+    temporaryChat,
+    smartModelSelection,
+    nativeToolMode,
+    modeCategory,
+  });
   const initial = buildConsumerToolInitial({
     userText: text,
     images,
@@ -151,6 +184,7 @@ export function openDirectTurn(
     thinkingLevel,
     smartModelSelection,
     temporaryChat,
+    featureMode: selectedFeatureMode,
     continuation,
     allowNativeTools,
     nativeToolMode,
