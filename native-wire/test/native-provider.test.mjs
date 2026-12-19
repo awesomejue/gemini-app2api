@@ -62,6 +62,16 @@ test('advertised models are exact modes 3/8/1/6, selected model labels, gemini-a
     assert.equal(result.resolvedModeCategory, 3);
     assert.equal(result.attribution, 'Used 4 Neon High model');
   }
+  // Upstream renamed Hydrogen -> Helium; gemini-helium aliases mode 1 and
+  // accepts the current Helium High attribution.
+  for (const aliasModel of ['gemini-helium', 'models/gemini-helium']) {
+    const { p, state } = fixture([event(frame('ok', { mode: 1, attribution: 'Used Helium High model' })), end()]);
+    const result = await p.runTurn('a', request({ model: aliasModel }));
+    assert.equal(result.model, 'gemini-hydrogen');
+    assert.equal(state.options[0].modeCategory, 1);
+    assert.equal(result.resolvedModeCategory, 1);
+    assert.equal(result.attribution, 'Used Helium High model');
+  }
   // gemini-neon rejects non-Neon or missing field-30 attribution.
   for (const badAttr of [null, 'Used 4 Argon model', 'Used 4 Hydrogen High model']) {
     const { p } = fixture([event(frame('ok', { mode: 3, attribution: badAttr })), end()]);

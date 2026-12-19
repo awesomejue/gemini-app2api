@@ -40,12 +40,14 @@ test('gemini-carbon is a native model on Chat and Responses, the unsupported-mod
   }
   // Mode 8 is Carbon now; retired gemini-argon still aliases to Neon, and native_search supports Neon (level 2) and Hydrogen (levels 0, 1, 2), not Carbon.
   assert.equal(normalizeChatRequest({ model: 'gemini-argon', messages: [user] }).model, 'gemini-neon');
+  assert.equal(normalizeChatRequest({ model: 'gemini-helium', messages: [user] }).model, 'gemini-hydrogen');
+  assert.equal(normalizeResponsesRequest({ model: 'models/gemini-helium', input: 'hello' }).body.model, 'gemini-hydrogen');
   invalid(() => normalizeChatRequest({ model: 'gemini-carbon', messages: [user], native_search: true }), 'UNSUPPORTED_NATIVE_SEARCH_MODE');
   for (const model of ['__proto__', 'constructor', 'prototype', 'models/__proto__', 'models/constructor', 'gemini-carbon ', 'GEMINI-CARBON']) {
     invalid(() => normalizeChatRequest({ model, messages: [user] }), 'UNSUPPORTED_MODEL', 'model');
     invalid(() => normalizeResponsesRequest({ model, input: 'hello' }), 'UNSUPPORTED_MODEL', 'model');
   }
-  assert.match(errorPayload({ code: 'UNSUPPORTED_MODEL', status: 400 }).error.message, /supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite \(alias: gemini-argon -> gemini-neon\)/);
+  assert.match(errorPayload({ code: 'UNSUPPORTED_MODEL', status: 400 }).error.message, /supported models are gemini-neon, gemini-carbon, gemini-hydrogen, gemini-flash-lite \(aliases: gemini-argon -> gemini-neon, gemini-helium -> gemini-hydrogen\)/);
 });
 
 test('Chat rejects unsupported keys, invalid images/roles/types/settings and ambiguous tool results', () => {

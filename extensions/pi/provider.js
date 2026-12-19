@@ -42,7 +42,7 @@ const PI_THINKING_LEVEL_MAP = Object.freeze({
 export const MODELS = Object.freeze(
   Object.entries(MODEL_SPECS).map(([id, spec]) => ({
     id,
-    name: spec.name,
+    name: id === 'gemini-hydrogen' ? 'Gemini Helium (Hydrogen)' : spec.name,
     api: API_ID,
     provider: PROVIDER_ID,
     baseUrl: BASE_URL,
