@@ -3,6 +3,8 @@ export const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 const MAX_FIELDS = 100000;
 const MAX_DEPTH = 32;
 const MAX_FIELD = 0x1fffffff;
+const MAX_UINT64 = 0xffffffffffffffffn;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 function bytes(input) {
   if (!Buffer.isBuffer(input)) throw new TypeError('Expected Buffer');
@@ -10,26 +12,137 @@ function bytes(input) {
   return input;
 }
 
-export function varint(value) {
-  if (typeof value !== 'bigint' && !Number.isSafeInteger(value)) throw new RangeError('Invalid integer');
-  let n = BigInt(value);
-  if (n < 0n || n > 0xffffffffffffffffn) throw new RangeError('Outside uint64');
-  const out = [];
-  do {
-    out.push(Number(n & 127n) | (n > 127n ? 128 : 0));
+function varintSizeNum(n) {
+  if (n < 0x80) return 1;
+  if (n < 0x4000) return 2;
+  if (n < 0x200000) return 3;
+  if (n < 0x10000000) return 4;
+  if (n < 0x800000000) return 5;
+  if (n < 0x40000000000) return 6;
+  if (n < 0x2000000000000) return 7;
+  return 8;
+}
+
+function varintSizeBig(n) {
+  if (n < 0x100000000000000n) return 8;
+  if (n < 0x8000000000000000n) return 9;
+  return 10;
+}
+
+function writeVarintNum(buf, offset, n) {
+  while (n > 0xffffffff) {
+    buf[offset++] = (n & 0x7f) | 0x80;
+    n = Math.floor(n / 128);
+  }
+  while (n > 0x7f) {
+    buf[offset++] = (n & 0x7f) | 0x80;
+    n >>>= 7;
+  }
+  buf[offset++] = n;
+  return offset;
+}
+
+function writeVarintBig(buf, offset, n) {
+  while (n > 127n) {
+    buf[offset++] = Number(n & 127n) | 0x80;
     n >>= 7n;
-  } while (n);
-  return Buffer.from(out);
+  }
+  buf[offset++] = Number(n);
+  return offset;
+}
+
+export function varint(value) {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) throw new RangeError('Invalid integer');
+    if (value < 0) throw new RangeError('Outside uint64');
+    const out = Buffer.allocUnsafe(varintSizeNum(value));
+    writeVarintNum(out, 0, value);
+    return out;
+  }
+  if (typeof value !== 'bigint') throw new RangeError('Invalid integer');
+  if (value < 0n || value > MAX_UINT64) throw new RangeError('Outside uint64');
+  if (value <= MAX_SAFE_BIGINT) {
+    const num = Number(value);
+    const out = Buffer.allocUnsafe(varintSizeNum(num));
+    writeVarintNum(out, 0, num);
+    return out;
+  }
+  const out = Buffer.allocUnsafe(varintSizeBig(value));
+  writeVarintBig(out, 0, value);
+  return out;
 }
 
 function readVarint(input, start) {
-  let n = 0n;
-  for (let i = 0; i < 10; i++) {
-    if (start + i >= input.length) throw new Error('Truncated varint');
-    const b = input[start + i];
+  const len = input.length;
+  let pos = start;
+
+  if (pos >= len) throw new Error('Truncated varint');
+  let b = input[pos++];
+  let lo = b & 127;
+  if ((b & 128) === 0) return { value: BigInt(lo), end: pos };
+
+  if (pos >= len) throw new Error('Truncated varint');
+  b = input[pos++];
+  lo |= (b & 127) << 7;
+  if ((b & 128) === 0) return { value: BigInt(lo), end: pos };
+
+  if (pos >= len) throw new Error('Truncated varint');
+  b = input[pos++];
+  lo |= (b & 127) << 14;
+  if ((b & 128) === 0) return { value: BigInt(lo), end: pos };
+
+  if (pos >= len) throw new Error('Truncated varint');
+  b = input[pos++];
+  lo |= (b & 127) << 21;
+  if ((b & 128) === 0) return { value: BigInt(lo), end: pos };
+
+  if (pos >= len) throw new Error('Truncated varint');
+  b = input[pos++];
+  let mid = b & 127;
+  if ((b & 128) === 0) return { value: BigInt(lo + mid * 0x10000000), end: pos };
+
+  if (pos >= len) throw new Error('Truncated varint');
+  b = input[pos++];
+  mid |= (b & 127) << 7;
+  if ((b & 128) === 0) return { value: BigInt(lo + mid * 0x10000000), end: pos };
+
+  if (pos >= len) throw new Error('Truncated varint');
+  b = input[pos++];
+  mid |= (b & 127) << 14;
+  if ((b & 128) === 0) return { value: BigInt(lo + mid * 0x10000000), end: pos };
+
+  if (pos >= len) throw new Error('Truncated varint');
+  b = input[pos++];
+  let hi = b & 127;
+  if ((b & 128) === 0) {
+    return { value: BigInt(lo + mid * 0x10000000) | (BigInt(hi) << 49n), end: pos };
+  }
+
+  if (pos >= len) throw new Error('Truncated varint');
+  b = input[pos++];
+  hi |= (b & 127) << 7;
+  if ((b & 128) === 0) {
+    return { value: BigInt(lo + mid * 0x10000000) | (BigInt(hi) << 49n), end: pos };
+  }
+
+  if (pos >= len) throw new Error('Truncated varint');
+  b = input[pos++];
+  if (b > 1) throw new Error('Varint overflows uint64');
+  hi |= (b & 127) << 14;
+  if ((b & 128) === 0) {
+    return { value: BigInt(lo + mid * 0x10000000) | (BigInt(hi) << 49n), end: pos };
+  }
+
+  throw new Error('Invalid varint');
+}
+
+function skipVarint(input, start) {
+  const len = input.length;
+  for (let i = 0, pos = start; i < 10; i++, pos++) {
+    if (pos >= len) throw new Error('Truncated varint');
+    const b = input[pos];
     if (i === 9 && b > 1) throw new Error('Varint overflows uint64');
-    n |= BigInt(b & 127) << BigInt(i * 7);
-    if (!(b & 128)) return { value: n, end: start + i + 1 };
+    if (b < 0x80) return pos + 1;
   }
   throw new Error('Invalid varint');
 }
@@ -37,13 +150,43 @@ function readVarint(input, start) {
 export function lengthDelimited(number, value) {
   bytes(value);
   if (!Number.isInteger(number) || number < 1 || number > MAX_FIELD) throw new RangeError('Invalid field number');
-  const result = Buffer.concat([varint(BigInt(number) * 8n + 2n), varint(value.length), value]);
+
+  const valLen = value.length;
+  const lenSize = varintSizeNum(valLen);
+  const tag = number * 8 + 2;
+  const tagSize = varintSizeNum(tag);
+  const result = Buffer.allocUnsafe(tagSize + lenSize + valLen);
+  let offset = writeVarintNum(result, 0, tag);
+  offset = writeVarintNum(result, offset, valLen);
+  result.set(value, offset);
   return bytes(result);
 }
 
 export function varintField(number, value) {
   if (!Number.isInteger(number) || number < 1 || number > MAX_FIELD) throw new RangeError('Invalid field number');
-  return Buffer.concat([varint(BigInt(number) * 8n + 0n), varint(BigInt(value))]);
+  const tag = number * 8;
+  const tagSize = varintSizeNum(tag);
+
+  if (typeof value === 'number') {
+    if (Number.isSafeInteger(value) && value >= 0) {
+      const out = Buffer.allocUnsafe(tagSize + varintSizeNum(value));
+      writeVarintNum(out, writeVarintNum(out, 0, tag), value);
+      return out;
+    }
+    value = BigInt(value);
+  } else if (typeof value !== 'bigint') {
+    value = BigInt(value);
+  }
+  if (value < 0n || value > MAX_UINT64) throw new RangeError('Outside uint64');
+  if (value <= MAX_SAFE_BIGINT) {
+    const num = Number(value);
+    const out = Buffer.allocUnsafe(tagSize + varintSizeNum(num));
+    writeVarintNum(out, writeVarintNum(out, 0, tag), num);
+    return out;
+  }
+  const out = Buffer.allocUnsafe(tagSize + varintSizeBig(value));
+  writeVarintBig(out, writeVarintNum(out, 0, tag), value);
+  return out;
 }
 
 // Unknown fields retain their original key/length/value bytes, even noncanonical
@@ -67,7 +210,7 @@ export function parse(input) {
         return { fields, end: pos, contentEnd: begin };
       }
       let payloadStart = pos, payloadEnd;
-      if (wire === 0) pos = readVarint(input, pos).end;
+      if (wire === 0) pos = skipVarint(input, pos);
       else if (wire === 1) pos += 8;
       else if (wire === 5) pos += 4;
       else if (wire === 2) {
