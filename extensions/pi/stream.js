@@ -225,6 +225,7 @@ export function createGeminiStreamHandler({
   NativeDirectProvider = DefaultNativeDirectProvider,
   automaticRecoveryKind = defaultAutomaticRecoveryKind,
   buildChatPayload = defaultBuildChatPayload,
+  createFrameTracker,
   estimateUsage = defaultEstimateUsage,
   resolveAccessToken,
   resolveCredentialIdentity = null,
@@ -253,6 +254,7 @@ export function createGeminiStreamHandler({
 
   function executeStream(model, context, options = {}, { simple = false } = {}) {
     const stream = createAssistantMessageEventStream();
+    const frameTracker = createFrameTracker?.(model.id, options?.reasoning);
 
     (async () => {
       const partial = {
@@ -583,6 +585,7 @@ export function createGeminiStreamHandler({
         };
         const provider = new NativeDirectProvider(authManager, {
           openTurn,
+          ...(frameTracker ? { framePolicy: frameTracker.policy } : {}),
           blobCache: sharedBlobCache,
           modelAlias: model.id,
           allowAutoModel: true,
@@ -876,6 +879,10 @@ export function createGeminiStreamHandler({
         }
         partial.stopReason = stopReason;
         partial.errorMessage = formatFriendlyError(error, isAborted, model?.id);
+        if (error?.code === 'NATIVE_FRAME_REJECTED' && !isAborted && frameTracker) {
+          const hint = frameTracker.errorHint();
+          if (hint) partial.errorMessage += ' ' + hint;
+        }
         stream.push({ type: 'error', reason: stopReason, error: partial });
         stream.end();
       } finally {

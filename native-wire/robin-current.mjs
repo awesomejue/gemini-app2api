@@ -553,14 +553,18 @@ export class GrpcMessageReader {
     this.header = Buffer.allocUnsafe(5);
     this.headerBytes = 0;
     this.expectedLength = null;
-    this.payloadChunks = [];
+    this.payload = null;
     this.payloadBytes = 0;
     this.closed = false;
   }
   push(bytes) {
+    return Array.from(this.readFrames(bytes));
+  }
+  // Yield one complete frame at a time so transport backpressure and byte
+  // limits also apply to multiple compressed messages in the same DATA chunk.
+  *readFrames(bytes, decompress = undefined) {
     if (this.closed) throw new Error('Reader already closed');
     if (!Buffer.isBuffer(bytes)) throw new TypeError('Expected Buffer');
-    const frames = [];
     let offset = 0;
     while (offset < bytes.length) {
       if (this.expectedLength === null) {
@@ -569,43 +573,40 @@ export class GrpcMessageReader {
         this.headerBytes += take;
         offset += take;
         if (this.headerBytes < 5) continue;
-        if (this.header[0] !== 0) throw new Error('Compressed gRPC messages not supported');
+        if (this.header[0] > 1) throw Object.assign(new Error('Invalid gRPC flag'), { frameReason: 'INVALID_FLAG' });
+        if (this.header[0] === 1 && !decompress) {
+          throw Object.assign(new Error('Compressed gRPC messages not supported'), { frameReason: 'UNSUPPORTED_COMPRESSION' });
+        }
         const length = this.header.readUInt32BE(1);
-        if (length > this.maxBytes) throw new RangeError('gRPC frame exceeds budget');
-        if (length === 0) {
-          frames.push(Buffer.alloc(0));
-          this.headerBytes = 0;
-          continue;
+        if (length > this.maxBytes) {
+          throw Object.assign(new RangeError('gRPC frame exceeds budget'), { frameReason: 'FRAME_TOO_LARGE' });
         }
         this.expectedLength = length;
-        continue;
+        // Own the bytes even when the caller reuses its input buffers. A
+        // fragmented message never needs an unbounded list of tiny buffers.
+        this.payload = Buffer.allocUnsafe(length);
       }
       const needed = this.expectedLength - this.payloadBytes;
       const take = Math.min(needed, bytes.length - offset);
-      const slice = bytes.subarray(offset, offset + take);
+      bytes.copy(this.payload, this.payloadBytes, offset, offset + take);
       offset += take;
       this.payloadBytes += take;
-      const owned = Buffer.from(slice);
-      if (this.payloadChunks.length === 0 && this.payloadBytes === this.expectedLength) {
-        frames.push(owned);
-        this.headerBytes = 0;
-        this.expectedLength = null;
-        this.payloadBytes = 0;
-        continue;
-      }
-      this.payloadChunks.push(owned);
       if (this.payloadBytes === this.expectedLength) {
-        frames.push(Buffer.concat(this.payloadChunks, this.expectedLength));
+        const frame = this.header[0] === 1 ? decompress(this.payload) : this.payload;
         this.headerBytes = 0;
         this.expectedLength = null;
-        this.payloadChunks = [];
+        this.payload = null;
         this.payloadBytes = 0;
+        yield frame;
       }
     }
-    return frames;
   }
   finish() {
     this.closed = true;
-    if (this.headerBytes > 0 || this.expectedLength !== null) throw new Error('Truncated gRPC stream');
+    if (this.headerBytes > 0 || this.expectedLength !== null) {
+      throw Object.assign(new Error('Truncated gRPC stream'), {
+        frameReason: this.expectedLength === null ? 'TRUNCATED_HEADER' : 'TRUNCATED_PAYLOAD',
+      });
+    }
   }
 }

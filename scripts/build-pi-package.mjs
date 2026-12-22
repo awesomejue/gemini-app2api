@@ -21,6 +21,7 @@ export const BUILD_OWNERSHIP_MARKER = '.pi-package-build-marker';
 
 export const ALLOWED_PI_RUNTIME_FILES = Object.freeze([
   'extensions/pi/index.js',
+  'extensions/pi/frame-diagnostics.js',
   'extensions/pi/provider.js',
   'extensions/pi/auth.js',
   'extensions/pi/transcript.js',
