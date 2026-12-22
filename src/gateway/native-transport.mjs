@@ -3,6 +3,7 @@ import { decodeGrpcMessage, KNOWN_GOAWAY_REASONS } from "./native-evidence.mjs";
  * Prompt tools finish one generation; caller results are new checked API turns.
  */
 import http2 from "node:http2";
+import { gunzipSync } from "node:zlib";
 import net from "node:net";
 import crypto from "node:crypto";
 import { buildConsumerToolInitial } from "../../native-wire/consumer-tool-codec.mjs";
@@ -20,7 +21,7 @@ import {
 } from "../../native-wire/robin-current.mjs";
 import { fault } from "./oauth-client-defaults.mjs";
 import { PROMPT_MAX_BYTES } from "../openai-contract.mjs";
-import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS } from './native-response-limits.mjs';
+import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS, frameByteLimit } from './native-response-limits.mjs';
 import { observeNative } from './native-diagnostic.mjs';
 import { connectHttp2, resolveOutboundUserAgent } from './outbound-proxy.mjs';
 export const DEFAULT_HTTP2_PING_INTERVAL_MS = 15_000;
@@ -142,6 +143,7 @@ export function openDirectTurn(
     videoFormat = "mp4",
     emitHeaders = false,
     diagnostic,
+    framePolicy,
     onHeaders,
   } = {},
   { connect = connectHttp2 } = {},
@@ -233,7 +235,42 @@ export function openDirectTurn(
     received = 0,
     queued = 0;
   const items = [],
-    reader = new GrpcMessageReader({ maxBytes: RESPONSE_LIMITS.frameBytes });
+    reader = new GrpcMessageReader({ maxBytes: frameByteLimit(framePolicy) });
+  let frames = 0, chunks = 0, largest = 0, decoded = 0, gzipFrames = 0;
+  let encoding = 'missing', contentType = 'missing', lastDataAt = null, reported = false;
+  let decompress;
+  const inflateFrame = (payload) => {
+    try {
+      const bytes = gunzipSync(payload, { maxOutputLength: reader.maxBytes });
+      gzipFrames++;
+      return bytes;
+    } catch (err) {
+      throw Object.assign(new Error('Invalid compressed gRPC frame'), {
+        frameReason: err?.code === 'ERR_BUFFER_TOO_LARGE' ? 'INFLATED_TOO_LARGE' : 'INVALID_GZIP',
+      });
+    }
+  };
+  // Diagnostics must not retain a buffer, raw header, URL or exception.
+  // Sample before stop() so our own CANCEL is not mistaken for a peer reset.
+  const report = (stage, reason) => {
+    if (reported || !framePolicy?.onReport) return;
+    reported = true;
+    try {
+      const completeHeader = reader.headerBytes === 5 && reader.header[0] <= 1;
+      const now = Date.now();
+      framePolicy.onReport({
+        stage, reason, encoding, contentType, httpStatus, grpcStatus,
+        resetCode: http2ResetCode ?? streamCloseCode ?? request?.rstCode ?? null,
+        goawayCode, socketEnded: Boolean(connectionEnd), pingSentCount,
+        elapsedMs: now - transportStartedAt, idleMs: lastDataAt === null ? null : now - lastDataAt,
+        requestBytes, modeCategory, thinkingLevel, receivedBytes: received,
+        chunks, frames, decodedBytes: decoded, largestFrameBytes: largest, gzipFrames,
+        queuedBytes: queued, limitBytes: reader.maxBytes, headerBytes: reader.headerBytes,
+        declaredBytes: completeHeader ? reader.header.readUInt32BE(1) : null,
+        payloadBytes: reader.payloadBytes,
+      });
+    } catch { /* Observability never changes a request outcome. */ }
+  };
   let itemHead = 0;
   const detachSocketListeners = () => {
     const current = socket;
@@ -296,8 +333,9 @@ export function openDirectTurn(
       items.push(event);
     }
   };
-  const fail = (code, status = 502) => {
+  const fail = (code, status = 502, frameReason, frameStage) => {
     if (closed) return;
+    report(frameStage ?? 'transport', frameReason ?? code);
     note('transport_failure', { code });
     error = fault(code, status);
     closed = true;
@@ -341,6 +379,7 @@ export function openDirectTurn(
   };
   const cancel = () => {
     if (closed) return;
+    report('cancel', 'CANCELLED');
     note('local_cancel');
     closed = true;
     items.length = 0;
@@ -516,6 +555,13 @@ export function openDirectTurn(
       note('peer_headers', { httpStatus: Number(headers[':status']), grpcStatus: Number(headers['grpc-status']) });
       if (typeof onHeaders === 'function') try { onHeaders(); } catch {}
       status(headers);
+      const media = String(headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
+      const enc = String(headers['grpc-encoding'] ?? '').trim().toLowerCase();
+      contentType = !media ? 'missing' : /^(application\/grpc)(\+proto)?$/.test(media) ? 'grpc' : 'other';
+      encoding = !enc ? 'missing' : enc === 'gzip' || enc === 'identity' ? enc : 'other';
+      if (framePolicy?.allowGzip === true && contentType === 'grpc' && encoding === 'gzip') {
+        decompress = inflateFrame;
+      }
       if (emitHeaders && !closed && httpStatus === 200) push({ type: 'headers', httpStatus });
     });
     request.on("trailers", headers => { lastInboundAt = Date.now(); note('peer_trailers', { grpcStatus: Number(headers['grpc-status']) }); status(headers); });
@@ -532,16 +578,23 @@ export function openDirectTurn(
       if (closed) return;
       lastInboundAt = Date.now();
       lastApplicationInboundAt = lastInboundAt;
+      lastDataAt = lastInboundAt;
+      chunks++;
       note('peer_data', { bytes: chunk.length });
       try {
         received += chunk.length;
         if (received > RESPONSE_LIMITS.wireBytes) return fail("NATIVE_RECEIVE_LIMIT");
-        for (const bytes of reader.push(chunk)) {
+        for (const bytes of reader.readFrames(chunk, decompress)) {
+          decoded += bytes.length;
+          if (decoded > RESPONSE_LIMITS.wireBytes) return fail("NATIVE_RECEIVE_LIMIT");
+          frames++;
+          largest = Math.max(largest, bytes.length);
           observeNative(diagnostic, 'frame', bytes);
           push({ type: "frame", bytes });
+          if (closed) break;
         }
-      } catch {
-        fail("NATIVE_FRAME_REJECTED");
+      } catch (err) {
+        fail("NATIVE_FRAME_REJECTED", 502, err?.frameReason ?? 'FRAME_READ_ERROR', 'data');
       }
     });
     request.on("end", () => {
@@ -555,10 +608,11 @@ export function openDirectTurn(
         reader.finish();
         push({ type: "end", httpStatus, grpcStatus });
         ended = true;
+        report('end', 'STREAM_ENDED');
         clearTimeout(timer);
         stopPing();
-      } catch {
-        fail("NATIVE_FRAME_REJECTED");
+      } catch (err) {
+        fail("NATIVE_FRAME_REJECTED", 502, err?.frameReason ?? 'FRAME_END_ERROR', 'end');
       }
     });
     note('local_half_close', { bytes: requestBytes });

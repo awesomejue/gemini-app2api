@@ -23,7 +23,7 @@ import { softErrorReason } from './gateway/soft-error.mjs';
 import { observeNative } from './gateway/native-diagnostic.mjs';
 export { MODEL_ALIASES, MODEL_SPECS, NATIVE_MODELS, canonicalModel, normalizeChatRequest, normalizeResponsesRequest, writeChatResponse, writeResponsesResponse };
 
-import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS, MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from './gateway/native-response-limits.mjs';
+import { NATIVE_RESPONSE_LIMITS as RESPONSE_LIMITS, frameByteLimit, MAX_CONTINUATION_BYTES, MAX_CONVERSATION_ID_LENGTH } from './gateway/native-response-limits.mjs';
 const MAX_THOUGHT_STREAM_BYTES = 1024 * 1024;
 const fail = (code, status = 502) => { throw protocolError(code, status); };
 // Diagnosis only: identifies which guard produced a non-monotonic failure. Byte counts
@@ -102,8 +102,8 @@ function one(fields, number) {
 // Bounded, privacy-safe classification of why a 1014 continuation handle was
 // unusable. Long conversations grow the opaque payload past the 4 KiB cap, which
 // used to look exactly like "the upstream sent no handle at all" (seeds stay 0).
-function decodeContinuationHandle(bytes) {
-  if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) return { handle: null, reason: null };
+function decodeContinuationHandle(bytes, maxBytes = RESPONSE_LIMITS.frameBytes) {
+  if (!Buffer.isBuffer(bytes) || bytes.length > maxBytes) return { handle: null, reason: null };
   let outer;
   try { outer = parse(bytes); } catch { return { handle: null, reason: null }; }
   const ext = outer.find(field => field.number === 1014 && field.wire === 2);
@@ -121,8 +121,8 @@ function decodeContinuationHandle(bytes) {
 function extractContinuationHandle(bytes) {
   return decodeContinuationHandle(bytes).handle;
 }
-function frameInfo(bytes, { includeThoughts = false, preferWrappedThought = false } = {}) {
-  if (!Buffer.isBuffer(bytes) || bytes.length > RESPONSE_LIMITS.frameBytes) fail('INVALID_NATIVE_RESPONSE');
+function frameInfo(bytes, { maxBytes = RESPONSE_LIMITS.frameBytes, includeThoughts = false, preferWrappedThought = false } = {}) {
+  if (!Buffer.isBuffer(bytes) || bytes.length > maxBytes) fail('INVALID_NATIVE_RESPONSE');
   const wrapper = one(parse(bytes), 1003);
   if (!wrapper) return null; // Opaque continuation handles deliberately ignored.
   const client = one(parse(wrapper.payload), 1);
@@ -215,7 +215,7 @@ const IDLE_TIMEOUT_SENTINEL = Symbol('IDLE_TIMEOUT_SENTINEL');
 export const EXECUTE_NATIVE_TURN = Symbol('executeNativeTurn');
 
 export class NativeDirectProvider {
-  constructor(authManager, { openTurn, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
+  constructor(authManager, { openTurn, framePolicy, uploadImages = uploadNativeImages, downloadImages = downloadRemoteImages, deleteConversation = undefined, nativeToolRunner = undefined, blobCache = createImageBlobCache(), timeoutMs = 600_000, postCompleteGraceMs = 2_000, postToolIdleMs = 6_000, postOutputIdleMs = 15_000, postOutputToolIdleMs = undefined, maxPostOutputThoughtHoldMs = undefined, modelAlias = 'gemini-neon', continuation = false, allowTextSnapshotReplacement = false, allowAutoModel = false } = {}) {
     if (!authManager || typeof authManager.getValidAccessToken !== 'function') throw new TypeError('authManager.getValidAccessToken required');
     if (typeof openTurn !== 'function') throw new TypeError('openTurn required');
     if (typeof uploadImages !== 'function') throw new TypeError('uploadImages required');
@@ -238,6 +238,10 @@ export class NativeDirectProvider {
     const allowedModels = allowAutoModel ? [...NATIVE_MODELS, 'gemini-auto'] : NATIVE_MODELS;
     if (!allowedModels.includes(resolvedAlias)) throw protocolError('UNSUPPORTED_MODEL', 400);
     this.authManager = authManager; this.openTurn = openTurn; this.uploadImages = uploadImages; this.timeoutMs = timeoutMs;
+    this.frameLimit = frameByteLimit(framePolicy);
+    this.framePolicy = framePolicy && Object.freeze({
+      maxBytes: this.frameLimit, allowGzip: framePolicy.allowGzip === true, onReport: framePolicy.onReport,
+    });
     this.postCompleteGraceMs = resolvedPostCompleteGraceMs;
     this.postToolIdleMs = resolvedPostToolIdleMs;
     this.postOutputIdleMs = resolvedPostOutputIdleMs;
@@ -605,6 +609,7 @@ export class NativeDirectProvider {
           ...(isAutoModel ? { smartModelSelection: true } : {}),
           timeoutMs, signal: controller.signal,
           emitHeaders: incremental,
+          ...(this.framePolicy ? { framePolicy: this.framePolicy } : {}),
           ...(typeof markOpenHeaders === 'function' ? { onHeaders: () => { try { markOpenHeaders(); } catch {} } } : {}),
           ...(context.nativeDiagnostic ? { diagnostic: context.nativeDiagnostic } : {}) });
         iterator = turn.events[Symbol.asyncIterator]();
@@ -761,7 +766,7 @@ export class NativeDirectProvider {
           }
           phase = 'decode';
           if (captureContinuation) {
-            const decoded1014 = decodeContinuationHandle(event.bytes);
+            const decoded1014 = decodeContinuationHandle(event.bytes, this.frameLimit);
             const ext1014 = decoded1014.handle;
             if (decoded1014.reason) {
               // A frame carrying an unusable 1014 must fail closed: never keep an earlier
@@ -788,7 +793,7 @@ export class NativeDirectProvider {
               capturedContinuation = ext1014;
             }
           }
-          const info = frameInfo(event.bytes, { includeThoughts, preferWrappedThought: thoughtWrapped12_1_1 });
+          const info = frameInfo(event.bytes, { maxBytes: this.frameLimit, includeThoughts, preferWrappedThought: thoughtWrapped12_1_1 });
           if (info?.thoughtWrapped) thoughtWrapped12_1_1 = true;
           if (captureContinuation && info?.conversationId) {
             if (continuationRequest) {
